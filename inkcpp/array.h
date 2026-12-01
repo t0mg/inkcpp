@@ -400,6 +400,11 @@ public:
 	// snapshot interface
 	bool                         can_be_migrated() const;
 	size_t                       snap(unsigned char* data, const snapper&) const;
+	// Stream snapshot bytes directly to a writer (no large contiguous alloc).
+	// Writer must provide: bool write(const void*, size_t).
+	// Returns bytes written, or 0 on failure. Byte-identical to snap().
+	template<typename Writer>
+	size_t snap_to_writer(Writer& w) const;
 	virtual const unsigned char* snap_load(const unsigned char* data, const loader&) = 0;
 
 protected:
@@ -633,6 +638,38 @@ inline size_t basic_restorable_array<T>::snap(unsigned char* data, const snapper
 		ptr = snap_write(ptr, _temp[i], should_write);
 	}
 	return static_cast<size_t>(ptr - data);
+}
+
+template<typename T>
+template<typename Writer>
+inline size_t basic_restorable_array<T>::snap_to_writer(Writer& w) const
+{
+	size_t written    = 0;
+	auto   writeChunk = [&](const void* data, size_t len) -> bool {
+		if (! w.write(data, len)) {
+			return false;
+		}
+		written += len;
+		return true;
+	};
+	if (! writeChunk(&_saved, sizeof(_saved))) {
+		return 0;
+	}
+	if (! writeChunk(&_capacity, sizeof(_capacity))) {
+		return 0;
+	}
+	if (! writeChunk(&_null, sizeof(_null))) {
+		return 0;
+	}
+	for (size_t i = 0; i < _capacity; ++i) {
+		if (! writeChunk(&_array[i], sizeof(T))) {
+			return 0;
+		}
+		if (! writeChunk(&_temp[i], sizeof(T))) {
+			return 0;
+		}
+	}
+	return written;
 }
 
 template<typename T>

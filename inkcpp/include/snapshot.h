@@ -78,7 +78,8 @@ public:
 	static size_t compute_size(const runner_interface* r);
 
 	/** Stream snapshot directly to a writer, section by section.
-	 *  Peak heap usage = max(globals_section_size, largest_runner_section_size).
+	 *  Streams globals piecewise (visit counts & container hashes without heap alloc)
+	 *  to avoid large contiguous allocations on fragmented heaps.
 	 *  @param r Runner (snapshots globals + all associated runners)
 	 *  @param w Writer to receive the snapshot data
 	 *  @return Total bytes written, or 0 on failure.

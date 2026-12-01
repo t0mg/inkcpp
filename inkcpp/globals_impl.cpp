@@ -11,10 +11,66 @@
 #include "system.h"
 #include "types.h"
 #include "value.h"
+#include <cstdio>
+#include <cstring>
 #include <new>
 
 namespace ink::runtime::internal
 {
+namespace
+{
+class buffered_snapshot_writer
+{
+public:
+	static constexpr size_t BUFFER_SIZE = 256;
+
+	explicit buffered_snapshot_writer(snapshot::writer& sink)
+	    : _sink(sink)
+	    , _used(0)
+	{
+	}
+
+	bool write(const void* data, size_t len)
+	{
+		if (len == 0) {
+			return true;
+		}
+		const unsigned char* src = static_cast<const unsigned char*>(data);
+		if (len <= BUFFER_SIZE - _used) {
+			memcpy(_buf + _used, src, len);
+			_used += len;
+			if (_used == BUFFER_SIZE) {
+				return flush();
+			}
+			return true;
+		}
+		if (! flush()) {
+			return false;
+		}
+		if (len >= BUFFER_SIZE) {
+			return _sink.write(src, len);
+		}
+		memcpy(_buf, src, len);
+		_used = len;
+		return true;
+	}
+
+	bool flush()
+	{
+		if (_used == 0) {
+			return true;
+		}
+		bool ok = _sink.write(_buf, _used);
+		_used   = 0;
+		return ok;
+	}
+
+private:
+	snapshot::writer& _sink;
+	unsigned char     _buf[BUFFER_SIZE];
+	size_t            _used;
+};
+} // namespace
 globals_impl::globals_impl(const story_impl* story)
     : _num_containers(story->num_containers())
     , _turn_cnt{0}
@@ -288,6 +344,8 @@ size_t globals_impl::stream_snapshot_to(snapshot::writer& w) const
 
 	size_t total_length = snapshot_impl::file_size(payload_len, runner_cnt, migratable);
 
+	buffered_snapshot_writer bw(w);
+
 	// Write Header
 	snapshot_impl::header hdr;
 	memset(&hdr, 0, sizeof(hdr));
@@ -297,15 +355,15 @@ size_t globals_impl::stream_snapshot_to(snapshot::writer& w) const
 	hdr.migratable  = migratable;
 	hdr.version     = snapshot_impl::SNAPSHOT_VERSION;
 
-	if (!w.write(&hdr, sizeof(hdr))) {
+	if (! bw.write(&hdr, sizeof(hdr))) {
 		return 0;
 	}
 
 	// Write Lookup Table
-	size_t num_offsets = runner_cnt + 1 + (migratable ? 1 : 0);
+	size_t   num_offsets = runner_cnt + 1 + (migratable ? 1 : 0);
 	uint32_t offsets[MAX_RUNNERS + 2];
 	uint32_t off = static_cast<uint32_t>(sizeof(hdr) + num_offsets * sizeof(uint32_t));
-	offsets[0] = off;
+	offsets[0]   = off;
 	off += static_cast<uint32_t>(globals_size);
 	for (size_t i = 0; i < runner_cnt; ++i) {
 		offsets[1 + i] = off;
@@ -315,22 +373,87 @@ size_t globals_impl::stream_snapshot_to(snapshot::writer& w) const
 		offsets[1 + runner_cnt] = off;
 	}
 
-	if (!w.write(offsets, num_offsets * sizeof(uint32_t))) {
+	if (! bw.write(offsets, num_offsets * sizeof(uint32_t))) {
 		return 0;
 	}
 
-	// Stream Globals payload
+	// Stream Globals payload piecewise (avoiding a contiguous globals_size alloc
+	// that can fail on fragmented PSRAM-less heaps). Order must match
+	// globals_impl::snap(): turn_cnt, visit_counts, container hashes,
+	// strings, lists, variables. Byte-identical output.
 	if (globals_size > 0) {
-		unsigned char* buf = new (std::nothrow) unsigned char[globals_size];
-		if (!buf) {
-			printf("[inkcpp] stream_snapshot_to: FAILED to alloc globals buf (%u bytes)\n",
-				(unsigned)globals_size);
+		size_t check = 0;
+
+		// turn_cnt
+		if (! bw.write(&_turn_cnt, sizeof(_turn_cnt))) {
 			return 0;
 		}
-		snap(buf, snapper);
-		bool ok = w.write(buf, globals_size);
-		delete[] buf;
-		if (!ok) {
+		check += sizeof(_turn_cnt);
+
+		// visit_counts (dominant allocation for container-heavy stories; no heap)
+		size_t vc_bytes = _visit_counts.snap_to_writer(bw);
+		if (vc_bytes == 0) {
+			printf("[inkcpp] stream_snapshot_to: visit_counts stream failed\n");
+			return 0;
+		}
+		check += vc_bytes;
+
+		// container hashes (buffered via bw, no heap)
+		for (unsigned i = 0; i < _visit_counts.capacity(); ++i) {
+			hash_t h = _owner->container_data(i)._hash;
+			if (! bw.write(&h, sizeof(h))) {
+				return 0;
+			}
+			check += sizeof(h);
+		}
+
+		// strings / lists / variables via small per-part buffers
+		auto stream_part = [&](size_t part_size, const char* part_name, auto snap_fn) -> bool {
+			if (part_size == 0) {
+				return true;
+			}
+			unsigned char* buf = new (std::nothrow) unsigned char[part_size];
+			if (! buf) {
+				printf(
+				    "[inkcpp] stream_snapshot_to: FAILED to alloc %s buf (%u bytes)\n",
+				    part_name, (unsigned) part_size
+				);
+				return false;
+			}
+			snap_fn(buf);
+			bool ok = bw.write(buf, part_size);
+			delete[] buf;
+			if (! ok) {
+				return false;
+			}
+			check += part_size;
+			return true;
+		};
+
+		size_t strings_size = _strings.snap(nullptr, snapper);
+		if (! stream_part(strings_size, "strings", [&](unsigned char* b) {
+			    _strings.snap(b, snapper);
+		    })) {
+			return 0;
+		}
+		size_t lists_size = _lists.snap(nullptr, snapper);
+		if (! stream_part(lists_size, "lists", [&](unsigned char* b) {
+			    _lists.snap(b, snapper);
+		    })) {
+			return 0;
+		}
+		size_t vars_size = _variables.snap(nullptr, snapper);
+		if (! stream_part(vars_size, "vars", [&](unsigned char* b) {
+			    _variables.snap(b, snapper);
+		    })) {
+			return 0;
+		}
+
+		if (check != globals_size) {
+			printf(
+			    "[inkcpp] stream_snapshot_to: globals piecewise size mismatch (%u vs %u)\n",
+			    (unsigned) check, (unsigned) globals_size
+			);
 			return 0;
 		}
 	}
@@ -341,15 +464,17 @@ size_t globals_impl::stream_snapshot_to(snapshot::writer& w) const
 		size_t rsz = runner_sizes[ri];
 		if (rsz > 0) {
 			unsigned char* buf = new (std::nothrow) unsigned char[rsz];
-			if (!buf) {
-				printf("[inkcpp] stream_snapshot_to: FAILED to alloc runner buf (%u bytes)\n",
-					(unsigned)rsz);
+			if (! buf) {
+				printf(
+				    "[inkcpp] stream_snapshot_to: FAILED to alloc runner buf (%u bytes)\n",
+				    (unsigned) rsz
+				);
 				return 0;
 			}
 			node->object->snap(buf, snapper);
-			bool ok = w.write(buf, rsz);
+			bool ok = bw.write(buf, rsz);
 			delete[] buf;
-			if (!ok) {
+			if (! ok) {
 				return 0;
 			}
 		}
@@ -357,9 +482,13 @@ size_t globals_impl::stream_snapshot_to(snapshot::writer& w) const
 
 	// Stream List Metadata (already resident in memory)
 	if (migratable && list_meta_sz > 0) {
-		if (!w.write(_owner->list_meta(), list_meta_sz)) {
+		if (! bw.write(_owner->list_meta(), list_meta_sz)) {
 			return 0;
 		}
+	}
+
+	if (! bw.flush()) {
+		return 0;
 	}
 
 	return total_length;
