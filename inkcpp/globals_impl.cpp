@@ -81,6 +81,9 @@ globals_impl::globals_impl(const story_impl* story)
     , _globals_initialized(false)
 {
 	_visit_counts.resize(_num_containers);
+#ifdef INK_ENABLE_CSTD
+	set_rng_seed(static_cast<uint32_t>(time(NULL)));
+#endif
 	if (_lists) {
 		// initialize static lists
 		_lists.init_static_list_flags(_owner->lists(), _variables);
@@ -277,12 +280,14 @@ void globals_impl::save()
 {
 	_visit_counts.save();
 	_variables.save();
+	_rng_backup = _rng.get_state();
 }
 
 void globals_impl::restore()
 {
 	_visit_counts.restore();
 	_variables.restore();
+	_rng.srand(_rng_backup);
 }
 
 void globals_impl::forget()
@@ -379,16 +384,25 @@ size_t globals_impl::stream_snapshot_to(snapshot::writer& w) const
 
 	// Stream Globals payload piecewise (avoiding a contiguous globals_size alloc
 	// that can fail on fragmented PSRAM-less heaps). Order must match
-	// globals_impl::snap(): turn_cnt, visit_counts, container hashes,
-	// strings, lists, variables. Byte-identical output.
+	// globals_impl::snap(): turn_cnt, story_seed, rng state, visit_counts,
+	// container hashes, strings, lists, variables. Byte-identical output.
 	if (globals_size > 0) {
 		size_t check = 0;
 
-		// turn_cnt
+		// turn_cnt, story_seed, rng state
 		if (! bw.write(&_turn_cnt, sizeof(_turn_cnt))) {
 			return 0;
 		}
 		check += sizeof(_turn_cnt);
+		if (! bw.write(&_story_seed, sizeof(_story_seed))) {
+			return 0;
+		}
+		check += sizeof(_story_seed);
+		uint32_t rng_state = _rng.get_state();
+		if (! bw.write(&rng_state, sizeof(rng_state))) {
+			return 0;
+		}
+		check += sizeof(rng_state);
 
 		// visit_counts (dominant allocation for container-heavy stories; no heap)
 		size_t vc_bytes = _visit_counts.snap_to_writer(bw);
@@ -509,6 +523,8 @@ size_t globals_impl::snap(unsigned char* data, const snapper& snapper) const
 	    "Only support snapshot of globals with runner! or you don't need a snapshot for this state"
 	);
 	ptr = snap_write(ptr, _turn_cnt, data != nullptr);
+	ptr = snap_write(ptr, _story_seed, data != nullptr);
+	ptr = snap_write(ptr, _rng.get_state(), data != nullptr);
 	ptr += _visit_counts.snap(data ? ptr : nullptr, snapper);
 	for (unsigned i = 0; i < _visit_counts.capacity(); ++i) {
 		ptr = snap_write(ptr, _owner->container_data(i)._hash, data != nullptr);
@@ -523,10 +539,14 @@ const unsigned char* globals_impl::snap_load(const unsigned char* ptr, const loa
 {
 	_globals_initialized = true;
 	ptr                  = snap_read(ptr, _turn_cnt);
-	ptr                  = _visit_counts.snap_load(ptr, loader);
-	size_t old_capacity  = _visit_counts.loaded_capacity();
+	ptr                  = snap_read(ptr, _story_seed);
+	uint32_t rng_state;
+	ptr = snap_read(ptr, rng_state);
+	_rng.srand(rng_state);
+	ptr                 = _visit_counts.snap_load(ptr, loader);
+	size_t old_capacity = _visit_counts.loaded_capacity();
 	// shuffle values if needed
-	if (loader.migratable) {
+	if (loader.migrate) {
 		// extend array if needed
 		if (_visit_counts.capacity() < _owner->num_containers()) {
 			_visit_counts.resize(_owner->num_containers());
@@ -544,22 +564,30 @@ const unsigned char* globals_impl::snap_load(const unsigned char* ptr, const loa
 	for (size_t i = 0; i < old_capacity; ++i) {
 		hash_t path;
 		ptr = snap_read(ptr, path);
-		if (! loader.migratable) {
+		if (! loader.migrate) {
+			// Not migrating, so this is the story the snapshot was taken from and the counts were loaded
+			// in container order. The stored hash only confirms that; it cannot be used to look the
+			// container up again. A tracked container without a name of its own (a sequence) stores
+			// hash 0, and named containers below an indexed one can share a name, so the lookup finds
+			// nothing or a different container.
 			inkAssert(i < _owner->num_containers(), "Container index exceeds story containers");
-			inkAssert(path == _owner->container_data(static_cast<container_t>(i))._hash, "Container hash mismatch in snapshot");
-		} else {
-			container_t c_id         = ~0U;
-			ip_t        container_ip = path != 0 ? _owner->find_offset_for(path) : nullptr;
-			bool        found        = container_ip != nullptr
-			          && _owner->find_container_id(
-			              static_cast<uint32_t>(container_ip - _owner->instructions()), c_id
-			          );
-			if (found) {
-				_visit_counts.set(c_id, _visit_counts.get_old(i));
-			}
+			inkAssert(
+			    _owner->container_data(static_cast<container_t>(i))._hash == path,
+			    "Snapshot does not match this story: tracked container %u differs.", ( unsigned ) i
+			);
+			continue;
+		}
+		container_t c_id         = ~0U;
+		ip_t        container_ip = path != 0 ? _owner->find_offset_for(path) : nullptr;
+		bool        found        = container_ip != nullptr
+		          && _owner->find_container_id(
+		              static_cast<uint32_t>(container_ip - _owner->instructions()), c_id
+		          );
+		if (found) {
+			_visit_counts.set(c_id, _visit_counts.get_old(i));
 		}
 	}
-	if (loader.migratable) {
+	if (loader.migrate) {
 		_visit_counts.forget();
 		_visit_counts.resize(_num_containers);
 	}

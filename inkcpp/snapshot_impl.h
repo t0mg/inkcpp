@@ -113,7 +113,7 @@ public:
 
 	static size_t                               file_size(size_t, size_t, bool);
 
-	static constexpr uint32_t SNAPSHOT_VERSION = 2;
+	static constexpr uint32_t SNAPSHOT_VERSION = 3; ///< 3: PR #185 (story seed/PRNG in globals, trimmed snapshot fields)
 
 	struct header {
 		uint32_t num_runners;
